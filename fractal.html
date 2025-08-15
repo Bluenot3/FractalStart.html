@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZEN Fractal Explorer + 3D Logo</title>
+  <style>
+    :root { --ui: rgba(0,0,0,.65); }
+    html,body { height:100%; margin:0; background:#000; overflow:hidden; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    #shaderContainer { position:fixed; inset:0; }
+    canvas { display:block; width:100%; height:100%; }
+    #controls {
+      position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+      background: var(--ui); color: #fff; padding: 10px 12px; border-radius: 10px;
+      display:flex; gap:14px; align-items:center; flex-wrap:wrap;
+      backdrop-filter: blur(6px);
+    }
+    #controls label { font-size:12px; opacity:.9; margin-right:6px; }
+    #controls .row { display:flex; align-items:center; gap:8px; }
+    input[type="range"] { width: 180px; }
+    button { padding:6px 10px; border-radius:8px; border:1px solid #333; background:#0b0b0b; color:#fff; cursor:pointer; }
+    button:hover{ background:#141414; }
+    .hint { position:absolute; top:10px; right:12px; color:#aaa; font-size:12px; background:var(--ui); padding:6px 8px; border-radius:8px; }
+  </style>
+</head>
+<body>
+  <!-- If you have the logo file, replace LOGO_DATA_URL below with a base64 data URL or host URL. -->
+  <!-- Example: <img id="logoSource" src="data:image/png;base64,AA..." hidden> -->
+  <img id="logoSource" src="LOGO_DATA_URL_HERE" hidden>
+
+  <div id="shaderContainer">
+    <canvas id="shaderCanvas"></canvas>
+    <div class="hint">Drag to pan fractal • Mouse wheel to zoom • Logo auto-rotates</div>
+    <div id="controls">
+      <button id="pauseButton">Pause</button>
+      <div class="row"><label for="colorShift">Color</label><input type="range" id="colorShift" min="0" max="1" step="0.01" value="0"></div>
+      <div class="row"><label for="complexity">Complexity</label><input type="range" id="complexity" min="4" max="24" step="1" value="14"></div>
+      <div class="row"><label for="zenOpacity">Fractal ↔ Logo</label><input type="range" id="zenOpacity" min="0" max="1" step="0.01" value="0.45"></div>
+      <div class="row"><label for="logoDepth">Logo Depth</label><input type="range" id="logoDepth" min="0" max="0.8" step="0.01" value="0.25"></div>
+      <div class="row"><label for="logoScale">Logo Scale</label><input type="range" id="logoScale" min="0.2" max="2.5" step="0.01" value="1.1"></div>
+      <div class="row"><label for="logoGlow">Glow</label><input type="range" id="logoGlow" min="0" max="3" step="0.01" value="1.2"></div>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script>
+  // ---- Fractal shader (full-screen background) ----
+  const fragmentShader = `
+    uniform float time; uniform vec2 resolution; uniform float zoom; uniform vec2 offset; 
+    uniform float colorShift; uniform float complexity; uniform float mixAmt; 
+
+    vec3 hsv(float h, float s, float v){
+      vec4 t = vec4(1.0, 2.0/3.0, 1.0/3.0, 3.0);
+      vec3 p = abs(fract(vec3(h)+t.xyz)*6.0 - vec3(t.w));
+      return v * mix(vec3(t.x), clamp(p-vec3(t.x), 0.0, 1.0), s);
+    }
+    mat2 r2(float a){ float s=sin(a), c=cos(a); return mat2(c,-s,s,c); }
+
+    void main(){
+      vec2 r = resolution, FC = gl_FragCoord.xy; float t=time*.2; vec4 o=vec4(0.0);
+      vec2 fc = (FC - 0.5*r)/zoom + 0.5*r + offset*r;
+      for(float i=0.0,g=0.0,e=0.0,s=0.0; ++i<85.; o.rgb += hsv(g*i*.1+colorShift, e, s/5e2)){
+        vec3 p = vec3((fc-.5*r)/r.y + vec2(0.,1.1), g+.1);
+        p.zx *= r2(t*.5);
+        s=2.;
+        for(int j=0;j++<200;j++){
+          if(float(j)>complexity) break; 
+          s*= e = max(1.02, 12./dot(p,p));
+          p = vec3(2.,5.,2.) - abs(abs(p)*e - vec3(5.,4.,4.));
+        }
+        g += mod(length(p.xz), p.y)/s; s = log2(s*.2);
+      }
+      gl_FragColor = vec4(o.rgb, 1.0);
+    }`;
+
+  let scene, camera, renderer, clock;
+  let quad, shaderMat;
+  let isPaused=false; let zoomLevel=1.0; let offset={x:0,y:0};
+  let isDragging=false, last={x:0,y:0};
+
+  let logoMesh, logoGroup, logoDisplaceStrength = 0.25, logoScale=1.1, logoGlow=1.2;
+
+  function init(){
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(55, window.innerWidth/window.innerHeight, 0.1, 100);
+    camera.position.set(0,0,5);
+
+    renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('shaderCanvas'), antialias:true, alpha:false });
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio||1));
+
+    clock = new THREE.Clock();
+
+    // Fullscreen background quad using the fractal shader
+    const bgGeo = new THREE.PlaneBufferGeometry(20, 20, 1, 1);
+    shaderMat = new THREE.ShaderMaterial({
+      uniforms: {
+        time:{value:0}, resolution:{value:new THREE.Vector2()}, zoom:{value:zoomLevel}, offset:{value:new THREE.Vector2(0,0)},
+        colorShift:{value:0}, complexity:{value:14}, mixAmt:{value:0.45}
+      },
+      fragmentShader: fragmentShader, vertexShader:`varying vec2 vUv; void main(){ vUv=uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+      depthWrite:false, depthTest:false
+    });
+    quad = new THREE.Mesh(bgGeo, shaderMat); quad.position.z = -8; scene.add(quad);
+
+    // 3D Logo (relief extruded from alpha via displacement)
+    const logoURL = document.getElementById('logoSource').getAttribute('src');
+    const loader = new THREE.TextureLoader();
+    loader.load(logoURL, (tex)=>{
+      tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter; tex.wrapS=tex.wrapT=THREE.ClampToEdgeWrapping;
+      const seg = 256; // high-res grid for smooth displacement
+      const geo = new THREE.PlaneBufferGeometry(2.2, 2.2, seg, seg);
+      const mat = new THREE.MeshPhysicalMaterial({
+        map: tex,
+        alphaMap: tex, transparent:true, depthTest:true, depthWrite:true,
+        roughness: 0.3, metalness: 0.0, clearcoat: 1.0, clearcoatRoughness: 0.2,
+        displacementMap: tex, displacementScale: logoDisplaceStrength,
+        emissive: new THREE.Color(0xffffff), emissiveIntensity: logoGlow, emissiveMap: tex
+      });
+      logoMesh = new THREE.Mesh(geo, mat);
+      logoGroup = new THREE.Group();
+      logoGroup.add(logoMesh);
+      logoGroup.rotation.x = Math.PI * -0.07; // slight tilt
+      scene.add(logoGroup);
+      updateLogoScale();
+
+      // Rim light via sprite bloom
+      const glowTex = makeRadialTex();
+      const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color:0xffffff, transparent:true, opacity:0.85 }));
+      glow.scale.set(4,4,1); glow.position.set(0,0, -0.2); logoGroup.add(glow);
+    });
+
+    // Lights for 3D feeling
+    const amb = new THREE.AmbientLight(0xffffff, 0.55); scene.add(amb);
+    const key = new THREE.DirectionalLight(0x88ccff, 1.1); key.position.set(2,3,4); scene.add(key);
+    const rim = new THREE.DirectionalLight(0x4488ff, 0.9); rim.position.set(-3,-2,2); scene.add(rim);
+
+    // Events
+    onResize(); window.addEventListener('resize', onResize);
+    const canvas = renderer.domElement;
+    canvas.addEventListener('wheel', onZoom, {passive:false});
+    canvas.addEventListener('mousedown', onDown); canvas.addEventListener('mousemove', onMove);
+    canvas.addEventListener('mouseup', onUp); canvas.addEventListener('mouseleave', onUp);
+
+    // UI hooks
+    bindUI();
+
+    animate();
+  }
+
+  function makeRadialTex(){
+    const s=256; const c=document.createElement('canvas'); c.width=c.height=s; const ctx=c.getContext('2d');
+    const g=ctx.createRadialGradient(s/2,s/2,0,s/2,s/2,s/2);
+    g.addColorStop(0,'rgba(255,255,255,0.8)'); g.addColorStop(0.6,'rgba(255,255,255,0.25)'); g.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle=g; ctx.fillRect(0,0,s,s); return new THREE.CanvasTexture(c);
+  }
+
+  function bindUI(){
+    document.getElementById('pauseButton').onclick = ()=>{ isPaused=!isPaused; document.getElementById('pauseButton').textContent=isPaused?'Resume':'Pause'; };
+    document.getElementById('colorShift').oninput = (e)=> shaderMat.uniforms.colorShift.value = parseFloat(e.target.value);
+    document.getElementById('complexity').oninput = (e)=> shaderMat.uniforms.complexity.value = parseFloat(e.target.value);
+    document.getElementById('zenOpacity').oninput = (e)=> shaderMat.uniforms.mixAmt.value = parseFloat(e.target.value);
+    document.getElementById('logoDepth').oninput = (e)=>{ logoDisplaceStrength = parseFloat(e.target.value); if(logoMesh) logoMesh.material.displacementScale = logoDisplaceStrength; };
+    document.getElementById('logoScale').oninput = (e)=>{ logoScale = parseFloat(e.target.value); updateLogoScale(); };
+    document.getElementById('logoGlow').oninput = (e)=>{ logoGlow = parseFloat(e.target.value); if(logoMesh) logoMesh.material.emissiveIntensity = logoGlow; };
+  }
+
+  function updateLogoScale(){ if(logoGroup){ logoGroup.scale.setScalar(logoScale); } }
+
+  function onResize(){
+    const w=window.innerWidth, h=window.innerHeight; renderer.setSize(w,h,false); camera.aspect = w/h; camera.updateProjectionMatrix();
+    shaderMat.uniforms.resolution.value.set(w,h);
+  }
+
+  function onZoom(e){ e.preventDefault(); const s= (e.deltaY>0? -1:1)*0.1; zoomLevel = THREE.MathUtils.clamp(zoomLevel + s, 0.1, 6.0); shaderMat.uniforms.zoom.value = zoomLevel; }
+  function onDown(e){ isDragging=true; last.x=e.clientX; last.y=e.clientY; }
+  function onMove(e){ if(isDragging){ const dx=e.clientX-last.x, dy=e.clientY-last.y; offset.x += dx/(window.innerWidth*zoomLevel); offset.y -= dy/(window.innerHeight*zoomLevel); shaderMat.uniforms.offset.value.set(offset.x, offset.y); last.x=e.clientX; last.y=e.clientY; } }
+  function onUp(){ isDragging=false; }
+
+  function animate(){ requestAnimationFrame(animate);
+    if(!isPaused){ shaderMat.uniforms.time.value += clock.getDelta(); }
+    // Subtle auto-rotate + mouse parallax
+    if(logoGroup){
+      const t = performance.now()*0.0003;
+      logoGroup.rotation.y = Math.sin(t)*0.25; logoGroup.rotation.x = -0.07 + Math.cos(t*1.4)*0.08;
+    }
+    renderer.render(scene, camera);
+  }
+
+  init();
+  </script>
+</body>
+</html>
